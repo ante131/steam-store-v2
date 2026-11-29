@@ -99,7 +99,19 @@
 
 <script>
 "use strict";
-const API = "https://store.steampowered.com";
+const STEAM = "https://store.steampowered.com";
+async function apiFetch(path){
+  const urls = [];
+  if (location.protocol === "http:" || location.protocol === "https:") urls.push("/steam/" + path);
+  urls.push(STEAM + "/" + path);
+  let lastErr = null;
+  for (const u of urls){
+    try { const r = await fetch(u); if (!r.ok) throw new Error("HTTP " + r.status); return await r.json(); }
+    catch(e){ lastErr = e; }
+  }
+  throw lastErr || new Error("network error");
+}
+const fileHint = "Steam blocks browser requests (no CORS headers). Run `python3 serve.py` in this folder and open http://127.0.0.1:8765";
 const VIEWS = { specials:"Deals", top_sellers:"Top Sellers", new_releases:"New Releases", coming_soon:"Coming Soon" };
 const state = { cc:"se", view:"top_sellers", term:"", sort:"relevance", items:[] };
 const grid = document.getElementById("grid");
@@ -121,7 +133,7 @@ const sleep = ms => new Promise(r=>setTimeout(r,ms));
 async function fetchDetails(appid){
   const c = cacheGet(appid); if (c) return c;
   await sleep(120);
-  const j = await fetch(`${API}/api/appdetails?appids=${appid}&cc=${state.cc}&l=en`).then(r=>r.json());
+  const j = await apiFetch(`api/appdetails?appids=${appid}&cc=${state.cc}&l=en`);
   const d = j[appid] && j[appid].success ? j[appid].data : null;
   const slim = d ? { name:d.name, type:d.type, is_free:d.is_free, header_image:d.header_image,
     price_overview:d.price_overview, meta:(d.metacritic&&d.metacritic.score)||null,
@@ -155,7 +167,7 @@ function cardHtml(it){
   if (it.reviewLabel) chips.push(`<span class="chip review ${reviewClass(it.reviewLabel)}">${esc(it.reviewLabel)}${it.reviewPct!=null?` (${it.reviewPct}%)`:""}</span>`);
   if (it.meta) chips.push(`<span class="chip meta">Meta ${it.meta}</span>`);
   const sub = [it.release||"", it.rec!=null?`${fmtCount(it.rec)} reviews`: (it.reviewCount!=null?`${fmtCount(it.reviewCount)} reviews`:"")].filter(Boolean).join(" · ");
-  return `<a class="card" href="${API}/app/${it.appid}/" target="_blank" rel="noopener">
+  return `<a class="card" href="${STEAM}/app/${it.appid}/" target="_blank" rel="noopener">
     <div class="thumb"><img loading="lazy" src="${esc(it.image||headerUrl(it.appid))}" data-fb="${esc(it.capsule||"")}" alt="">
       ${it.discount?`<span class="disc">-${it.discount}%</span>`:""}</div>
     <div class="body">
@@ -204,7 +216,9 @@ function applySort(){
 
 async function loadFeatured(view){
   setStatus("Loading…"); skeletons(12);
-  const j = await fetch(`${API}/api/featuredcategories?cc=${state.cc}&l=en`).then(r=>r.json());
+  let j;
+  try { j = await apiFetch(`api/featuredcategories?cc=${state.cc}&l=en`); }
+  catch(e){ grid.innerHTML=""; setStatus("Could not reach Steam: " + e.message + (location.protocol==="file:" ? " — " + fileHint : ""), true); return; }
   const items = ((j[view]&&j[view].items)||[]).slice(0,40).map(it => ({
     appid: it.id, name: it.name, image: it.header_image||it.large_capsule_image, capsule: it.small_capsule_image,
     currency: it.currency, final: it.final_price, initial: it.original_price, discount: it.discount_percent||0,
@@ -247,7 +261,7 @@ async function loadSearch(term){
   setStatus("Searching…"); skeletons(12);
   state.term = term;
   try {
-    const j = await fetch(`${API}/search/results/?term=${encodeURIComponent(term)}&start=0&count=50&sort_by=Relevance&infinite=1&cc=${state.cc}&l=en`).then(r=>r.json());
+    const j = await apiFetch(`search/results/?term=${encodeURIComponent(term)}&start=0&count=50&sort_by=Relevance&infinite=1&cc=${state.cc}&l=en`);
     const doc = new DOMParser().parseFromString(j.results_html||"", "text/html");
     const items = [...doc.querySelectorAll("a.search_result_row")].map(parseRow).filter(Boolean);
     if (!items.length) throw new Error("empty");
@@ -261,14 +275,19 @@ async function loadSearch(term){
     });
     setStatus(`${items.length} results for “${term}” · prices for cc=${state.cc}`);
   } catch(e) {
-    const j = await fetch(`${API}/api/storesearch/?term=${encodeURIComponent(term)}&cc=${state.cc}&l=en`).then(r=>r.json());
-    const items = (j.items||[]).filter(i=>i.type==="app").map(i => ({
-      appid:i.id, name:i.name, capsule:i.tiny_image, image:headerUrl(i.id),
-      currency:i.price?.currency, final:i.price?.final, initial:i.price?.initial, discount:0,
-      meta:i.metascore?+i.metascore:null, rec:null, release:"", reviewLabel:null, reviewPct:null, reviewCount:null
-    }));
-    state.items = items; applySort();
-    setStatus(`${items.length} results for “${term}” (fallback search) · prices for cc=${state.cc}`);
+    try {
+      const j = await apiFetch(`api/storesearch/?term=${encodeURIComponent(term)}&cc=${state.cc}&l=en`);
+      const items = (j.items||[]).filter(i=>i.type==="app").map(i => ({
+        appid:i.id, name:i.name, capsule:i.tiny_image, image:headerUrl(i.id),
+        currency:i.price?.currency, final:i.price?.final, initial:i.price?.initial, discount:0,
+        meta:i.metascore?+i.metascore:null, rec:null, release:"", reviewLabel:null, reviewPct:null, reviewCount:null
+      }));
+      state.items = items; applySort();
+      setStatus(`${items.length} results for “${term}” (fallback search) · prices for cc=${state.cc}`);
+    } catch(e2){
+      grid.innerHTML = "";
+      setStatus("Search failed: " + e2.message + (location.protocol==="file:" ? " — " + fileHint : ""), true);
+    }
   }
 }
 
@@ -293,6 +312,7 @@ document.getElementById("sort").addEventListener("change", e => { state.sort = e
 document.getElementById("cc").addEventListener("change", e => { state.cc = e.target.value; state.term=""; document.getElementById("q").value=""; loadFeatured(state.view); });
 
 buildTabs();
+if (location.protocol === "file:") setStatus(fileHint, true);
 loadFeatured("top_sellers");
 </script>
 </body>
